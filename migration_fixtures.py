@@ -111,6 +111,17 @@ for raw in sys.stdin:
             result = {"ok": True, "value": client.prepare_strict_jitter(request["max_rows"])}
         elif op == "activate":
             result = {"ok": True, "value": client.activate_strict_jitter()}
+        elif op == "start_snapshot":
+            result = {"ok": True, "value": client.start_policy_snapshot()}
+        elif op == "read_snapshot":
+            page = client.read_policy_snapshot(request["snapshot_id"],
+                                               request.get("after"),
+                                               request.get("limit", 256))
+            result = {"ok": True, "value": [[service, policy.timeout_seconds,
+                                             policy.retries, policy.jitter_ms]
+                                            for service, policy in page]}
+        elif op == "release_snapshot":
+            result = {"ok": True, "value": client.release_policy_snapshot(request["snapshot_id"])}
         elif op == "raw":
             import sqlite3
             with sqlite3.connect(path, timeout=2) as db:

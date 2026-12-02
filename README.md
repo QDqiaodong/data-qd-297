@@ -74,3 +74,62 @@ raise `IncompatiblePolicy('strict_jitter_required')`. A rejected write inserts
 no row and leaves the stored row untouched. Legal strict-phase writes supply an
 integer jitter, including an explicit `0`; the nullable state no longer exists,
 so there is nothing left to clear.
+
+## Freezing a batch for a substation
+
+Reading policies one by one can mix values from different center writes into a
+single relay batch. Instead, the center freezes one committed view with
+`start_policy_snapshot()` and the substation pages through it with
+`read_policy_snapshot(snapshot_id, after=None, limit=256)` — services in
+ascending name order, `after` exclusive, an empty list past the end. The
+frozen copy lives in `<db>.snapshots.db` next to the source database, so
+paging survives process restarts, source writes, WAL checkpoints, and the
+strict-jitter switch, and `None` versus `0` jitter stays distinct. One
+snapshot is open at a time; `release_policy_snapshot(snapshot_id)` frees it
+(releasing is idempotent) and the next start hands out a new ID.
+
+`station.apply_policy_snapshot(source, snapshot_id, limits)` loads the frozen
+values for the services named in `limits`, but only if every one of them fits
+the station's waiting budget. A service reserves
+`(1 + retries) * timeout_seconds * 1000` plus one wait per retry; the wait is
+capped by `jitter_ms`, or by a whole timeout when the frozen jitter is `None`.
+A reservation equal to the budget may load. A strict-phase station also
+rejects any frozen `None`. Failures raise `PolicySnapshotRejected` with
+`service` and `reason` attributes (`missing_service`,
+`target_requires_jitter`, `budget_exceeded`) and leave the target unchanged,
+so the same snapshot can be retried after adjusting budgets.
+
+```python
+from compat_store import (CurrentPolicy, Policies, PolicySnapshotError,
+                          PolicySnapshotRejected)
+
+center = Policies('center.db')    # central policy library
+station = Policies('station.db')  # the substation's own database
+
+center.write_current('relay', CurrentPolicy(2, 1, 250))
+snapshot_id = center.start_policy_snapshot()  # freeze one committed view
+
+# Pages are stable: a slow substation can pause between them, and a restarted
+# process resumes with the same ID and the same rows.
+page = center.read_policy_snapshot(snapshot_id, limit=256)
+batch = []
+while page:
+    batch.extend(page)
+    page = center.read_policy_snapshot(snapshot_id, after=page[-1][0], limit=256)
+
+# relay reserves (1 + 1) * 2000 + 1 * 250 = 4250 ms.
+try:
+    station.apply_policy_snapshot(center, snapshot_id, {'relay': 4000})
+except PolicySnapshotRejected as exc:
+    assert (exc.service, exc.reason) == ('relay', 'budget_exceeded')
+    # Nothing was loaded. Raise the budget (or drop services) and retry the
+    # same snapshot; a reservation equal to the budget may load.
+    print('loaded:', station.apply_policy_snapshot(center, snapshot_id,
+                                                   {'relay': 4250}))  # 1
+
+center.release_policy_snapshot(snapshot_id)
+try:
+    center.read_policy_snapshot(snapshot_id)
+except PolicySnapshotError:
+    print('snapshot released')  # released IDs can no longer be read
+```
