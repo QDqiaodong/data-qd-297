@@ -201,3 +201,87 @@ with tempfile.TemporaryDirectory() as tmp:
 
 完整的中文验收演示（含 1024 项大容量日历的计时与容量核对）见
 `python3 launch_window_demo.py`。
+
+## 接续执行已出票的 relay 任务 (`RelayRuntime`)
+
+`RelayRuntime(station, receipts_path)` 把一个已有的 `Policies` 实例与另一个
+SQLite 文件（接收库）固定配对；重开同一对文件即可在进程退出后继续。票、承诺
+与接收时冻结的策略仍在分站库，尝试领取与结果都在接收库，因此换 worker 时
+"没收到返回"不会被当作投递失败：只要回报已在接收库提交，替补进程就能查到。
+中心装载、本站策略更新或严格切换都不改变已出票任务的执行规则。两个库的日志
+模式都保持不变，所有时钟由调用方传入。
+
+- `poll_attempt(window_id, pool, now_ms)` 领取下一次尝试，返回
+  `AttemptPermit(window_id, job_id, pool, attempt_no, opened_ms, expires_ms)`
+  或 `None`。`pool=None` 选桥接票，其他池名选该池已揭示的票；未出票的承诺
+  不可执行。每个 `(window_id, pool)` 同时只有一张未出结果且未过期的许可，
+  替补 worker 在该时段内领到同一张。到期未回报的尝试先在接收库定案为
+  `timeout`（结果时刻为 `expires_ms`），随后同一次调用继续领取：在已到可
+  领取时间且仍能跑满一次 timeout（`expires_ms <= deadline_ms`）的票中按
+  `(可领取时间, job_id)` 取最小。可重试结果（`retryable`/`timeout`）的下次
+  可领取时间为结果时刻加冻结的 `jitter_ms`（`None` 加整个 timeout，`0`
+  可立即重试）。次数用完、从下次可领取时间起跑不满一次 timeout、或调用方
+  来晚，任务都结束为 `exhausted`；等待重试的任务不妨碍同池其他票。
+- `finish_attempt(permit, now_ms, result, *, after_target_commit=None)` 记录
+  `delivered` 或 `retryable` 并返回实际记录的结果。新回报只在
+  `[opened_ms, expires_ms)` 内被接受（早于 `opened_ms` 抛 `ValueError`，
+  到期抛 `attempt_expired`）。同一许可同一结果的重放返回原结果、保持首次
+  结果时刻；不同结果抛 `result_conflict`；已定案 `timeout` 的一律
+  `attempt_expired`。`after_target_commit` 只在实际新提交后、方法返回前
+  调用一次，此时其他进程已能读到回执并继续领取。接收库提供
+  `relay_receipts(window_id, job_id, attempt_no, result, decided_at_ms)`
+  供独立连接读取；`delivered` 行即投递凭据，每个任务最多一张。
+- `delivery_state(window_id, job_id)` 返回 `(state, attempts_started)`，
+  `state` 为 `scheduled` / `in_flight` / `retry_wait` / `delivered` /
+  `exhausted`；查询本身不推进时钟。状态拒绝抛 `RelayRuntimeError`，
+  `reason` 为 `unknown_window` / `ticket_unavailable` / `invalid_permit` /
+  `attempt_expired` / `result_conflict`。
+
+```python
+import sqlite3
+import tempfile
+from pathlib import Path
+from compat_store import (AttemptPermit, CurrentPolicy, Policies,
+                          RelayRuntime)
+
+with tempfile.TemporaryDirectory() as tmp:
+    station_path = Path(tmp) / 'station.db'
+    receipts_path = Path(tmp) / 'receipts.db'
+    station = Policies(station_path)
+    station.write_current('relay', CurrentPolicy(1, 1, None))
+    station.open_launch_window('cutover', 1000, 1, pools=['east'],
+                               planned=[], rollback=[])
+    station.admit_launches('cutover', [('job-1', 'relay', 1000, 9000, ['east'])])
+    station.dispatch_bridge('cutover')
+
+    runtime = RelayRuntime(station, receipts_path)
+    permit = runtime.poll_attempt('cutover', None, 1000)
+    assert permit == AttemptPermit('cutover', 'job-1', None, 1, 1000, 2000)
+
+    # 回报在接收库提交后才调用钩子，此刻其他进程已能读到回执。
+    runtime.finish_attempt(permit, 1500, 'retryable',
+                           after_target_commit=lambda: print('receipt committed'))
+
+    # 进程退出后用同一对文件重开，已提交的结果决定后续领取。
+    reopened = RelayRuntime(Policies(station_path), receipts_path)
+    assert reopened.delivery_state('cutover', 'job-1') == ('retry_wait', 1)
+    # 冻结 jitter 为 None，等待一个完整 timeout：2500 才能再次领取。
+    assert reopened.poll_attempt('cutover', None, 2499) is None
+    retry = reopened.poll_attempt('cutover', None, 2500)
+    assert retry.attempt_no == 2
+    reopened.finish_attempt(retry, 2600, 'delivered')
+    assert reopened.delivery_state('cutover', 'job-1') == ('delivered', 2)
+
+    with sqlite3.connect(receipts_path) as db:
+        print(db.execute('SELECT job_id, attempt_no, result, decided_at_ms '
+                         'FROM relay_receipts ORDER BY attempt_no').fetchall())
+    # [('job-1', 1, 'retryable', 1500), ('job-1', 2, 'delivered', 2600)]
+```
+
+接收库被其他进程持有时，`poll_attempt` 与 `finish_attempt` 保留原始的
+`sqlite3.OperationalError`（连接等待约两秒后抛出），已领取的许可不受
+影响：在 `[opened_ms, expires_ms)` 内用同一张许可重试 `finish_attempt`
+即可，失败不会留下回执也不消耗次数。分站库被他人持有写事务并不阻碍
+回报——回报只写接收库；同样，等待接收库写锁或执行回报钩子的进程不会
+占住分站库的写锁。完整的验收演示（含 worker 进程被杀后的接续与两种锁
+场景）见 `python3 relay_runtime_demo.py`。

@@ -12,6 +12,12 @@ it under its own waiting budget.  Frozen rows live in a persistent auxiliary
 store next to the database file, so snapshots survive process exits, WAL
 checkpoints, and the strict-jitter switch without holding a SQLite
 transaction open across requests.
+
+Issued launch tickets are executed through :class:`RelayRuntime`, which pairs
+the station database with a second SQLite file of delivery receipts.  Relay
+workers can be replaced mid-attempt: a result committed by a process that
+then dies is already visible to its replacement, and reporting never needs
+the station database.
 """
 import json
 import os
@@ -1259,4 +1265,352 @@ def _match_calendar(window, jobs, outcome):
         start_ms, pool, _capacity = window['calendars'][outcome][slot_index]
         assignment.append((start_ms, pool))
     return assignment
+
+
+# --- relay runtime ----------------------------------------------------
+#
+# Issued launch tickets are executed by pairing the station database with a
+# second SQLite file, the receipts database.  The station file stays the
+# source of truth for commitments, tickets, and the frozen per-request
+# policy; every attempt claim and every committed result lives in the
+# receipts file.  A replacement worker resumes by re-reading the same pair:
+# a result committed by a process that died before returning is already
+# visible, and reporting a result never touches the station database, so a
+# station write transaction held elsewhere cannot block a delivery.  Neither
+# file's journal mode is changed.
+
+_MAX_ATTEMPT_RESULTS = 101  # one initial attempt plus at most 100 retries
+
+
+class RelayRuntimeError(Exception):
+    """A relay-runtime request is rejected by the recorded attempt state.
+
+    ``reason`` is one of ``unknown_window`` (no such window when claiming or
+    querying), ``ticket_unavailable`` (the job has no issued ticket),
+    ``invalid_permit`` (the reported permit does not match the issued
+    records), ``attempt_expired`` (the attempt is decided ``timeout`` or its
+    report window has passed), or ``result_conflict`` (the permit already has
+    a different committed result).
+    """
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class AttemptPermit:
+    window_id: str
+    job_id: str
+    pool: Optional[str]
+    attempt_no: int
+    opened_ms: int
+    expires_ms: int
+
+
+class RelayRuntime:
+    """Claim and record delivery attempts for issued launch tickets.
+
+    ``station`` is an existing :class:`Policies` instance and
+    ``receipts_path`` is a second SQLite file paired with it; reopening the
+    same pair of files resumes the work after a process exit.  Claims follow
+    each ticket's frozen policy, so later center loads, station policy
+    writes, or the strict-jitter switch never change an issued task.  All
+    clocks are caller-supplied milliseconds.
+    """
+
+    def __init__(self, station, receipts_path):
+        if not isinstance(station, Policies):
+            raise ValueError('station must be a Policies instance')
+        if not isinstance(receipts_path, (str, os.PathLike)):
+            raise ValueError('receipts_path must be a filesystem path')
+        self.station = station
+        self.receipts_path = receipts_path
+        with self._receipts(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS relay_attempts ('
+                       'window_id TEXT NOT NULL, job_id TEXT NOT NULL, '
+                       'attempt_no INTEGER NOT NULL, pool TEXT, '
+                       'opened_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, '
+                       'PRIMARY KEY (window_id, job_id, attempt_no))')
+            db.execute('CREATE TABLE IF NOT EXISTS relay_receipts ('
+                       'window_id TEXT NOT NULL, job_id TEXT NOT NULL, '
+                       'attempt_no INTEGER NOT NULL, result TEXT NOT NULL, '
+                       'decided_at_ms INTEGER NOT NULL, '
+                       'PRIMARY KEY (window_id, job_id, attempt_no))')
+            db.execute('CREATE TABLE IF NOT EXISTS relay_exhausted ('
+                       'window_id TEXT NOT NULL, job_id TEXT NOT NULL, '
+                       'decided_at_ms INTEGER NOT NULL, '
+                       'PRIMARY KEY (window_id, job_id))')
+
+    @contextmanager
+    def _receipts(self, *, write=False):
+        # Same two-second busy budget as the station connections.  A genuine
+        # BUSY/LOCKED surfaces as the original sqlite3.OperationalError; the
+        # rolled-back attempt stays claimable and the permit stays valid.
+        with closing(sqlite3.connect(self.receipts_path, timeout=2)) as db, db:
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield db
+
+    @staticmethod
+    def _check_window_id(window_id):
+        if not Policies._valid_name(window_id):
+            raise ValueError('window_id must be a string of 1 to 128 UTF-8 bytes')
+
+    @staticmethod
+    def _check_now(now_ms):
+        if not Policies._valid_ms(now_ms):
+            raise ValueError('now_ms must be an integer from 0 to 2**53-1')
+
+    def _load_pool_tickets(self, window_id, pool):
+        """Issued tickets of one pool with their frozen request data."""
+        with self.station._db() as db:
+            if db.execute('SELECT 1 FROM launch_windows WHERE window_id=?',
+                          (window_id,)).fetchone() is None:
+                raise RelayRuntimeError('unknown_window')
+            if pool is not None and db.execute(
+                    'SELECT 1 FROM launch_pools WHERE window_id=? AND pool=?',
+                    (window_id, pool)).fetchone() is None:
+                raise ValueError(f'unregistered pool: {pool!r}')
+            if pool is None:
+                rows = db.execute(
+                    'SELECT t.job_id, t.start_ms, j.timeout_seconds, j.retries, '
+                    'j.jitter_ms, j.deadline_ms FROM launch_tickets t '
+                    'JOIN launch_jobs j ON j.window_id=t.window_id '
+                    'AND j.job_id=t.job_id '
+                    "WHERE t.window_id=? AND t.phase='bridge' ORDER BY t.job_id",
+                    (window_id,)).fetchall()
+            else:
+                rows = db.execute(
+                    'SELECT t.job_id, t.start_ms, j.timeout_seconds, j.retries, '
+                    'j.jitter_ms, j.deadline_ms FROM launch_tickets t '
+                    'JOIN launch_jobs j ON j.window_id=t.window_id '
+                    'AND j.job_id=t.job_id '
+                    "WHERE t.window_id=? AND t.phase='future' AND t.pool=? "
+                    'ORDER BY t.job_id', (window_id, pool)).fetchall()
+        return tuple({'job_id': job_id, 'start_ms': start_ms,
+                      'timeout_seconds': timeout_seconds, 'retries': retries,
+                      'jitter_ms': jitter_ms, 'deadline_ms': deadline_ms}
+                     for job_id, start_ms, timeout_seconds, retries, jitter_ms,
+                     deadline_ms in rows)
+
+    @staticmethod
+    def _settle_in_flight(db, window_id, pool, now_ms):
+        """Return the pool's live permit, deciding any expired one as timeout."""
+        rows = db.execute(
+            'SELECT a.job_id, a.attempt_no, a.opened_ms, a.expires_ms '
+            'FROM relay_attempts a LEFT JOIN relay_receipts r '
+            'ON r.window_id=a.window_id AND r.job_id=a.job_id '
+            'AND r.attempt_no=a.attempt_no '
+            'WHERE a.window_id=? AND a.pool IS ? AND r.attempt_no IS NULL '
+            'ORDER BY a.expires_ms', (window_id, pool)).fetchall()
+        for job_id, attempt_no, opened_ms, expires_ms in rows:
+            if now_ms < expires_ms:
+                # Still valid: a replacement worker gets the same permit back.
+                return AttemptPermit(window_id, job_id, pool, attempt_no,
+                                     opened_ms, expires_ms)
+            # Expired without a committed result: decide it at its own expiry
+            # instant, then keep looking for a claimable ticket in this call.
+            db.execute('INSERT INTO relay_receipts VALUES (?,?,?,?,?)',
+                       (window_id, job_id, attempt_no, 'timeout', expires_ms))
+        return None
+
+    @staticmethod
+    def _record_exhausted(db, window_id, job_id, now_ms):
+        db.execute('INSERT OR IGNORE INTO relay_exhausted VALUES (?,?,?)',
+                   (window_id, job_id, now_ms))
+
+    def _claim_next(self, db, window_id, pool, tickets, now_ms):
+        best = None
+        for ticket in tickets:
+            job_id = ticket['job_id']
+            timeout_ms = ticket['timeout_seconds'] * 1000
+            if db.execute('SELECT 1 FROM relay_exhausted WHERE window_id=? '
+                          'AND job_id=?', (window_id, job_id)).fetchone():
+                continue
+            if db.execute("SELECT 1 FROM relay_receipts WHERE window_id=? "
+                          "AND job_id=? AND result='delivered'",
+                          (window_id, job_id)).fetchone():
+                continue
+            last = db.execute('SELECT MAX(attempt_no) FROM relay_attempts '
+                              'WHERE window_id=? AND job_id=?',
+                              (window_id, job_id)).fetchone()[0]
+            if last is None:
+                claimable_ms, next_no = ticket['start_ms'], 1
+            else:
+                if last >= 1 + ticket['retries']:
+                    self._record_exhausted(db, window_id, job_id, now_ms)
+                    continue
+                decided = db.execute(
+                    'SELECT decided_at_ms FROM relay_receipts '
+                    'WHERE window_id=? AND job_id=? AND attempt_no=?',
+                    (window_id, job_id, last)).fetchone()
+                if decided is None:
+                    continue  # in flight; settled above for this pool
+                wait = (ticket['jitter_ms'] if ticket['jitter_ms'] is not None
+                        else timeout_ms)
+                claimable_ms, next_no = decided[0] + wait, last + 1
+            if claimable_ms + timeout_ms > ticket['deadline_ms']:
+                # Even from its next claimable time the job can never run a
+                # full timeout inside the request deadline again.
+                self._record_exhausted(db, window_id, job_id, now_ms)
+                continue
+            if claimable_ms > now_ms:
+                continue  # scheduled or waiting out its retry pause
+            if now_ms + timeout_ms > ticket['deadline_ms']:
+                # It could have made its deadline, but the caller showed up
+                # too late to run a full timeout from now.
+                self._record_exhausted(db, window_id, job_id, now_ms)
+                continue
+            key = (claimable_ms, job_id)
+            if best is None or key < best[0]:
+                best = (key, next_no, timeout_ms)
+        if best is None:
+            return None
+        (_claimable, job_id), next_no, timeout_ms = best
+        db.execute('INSERT INTO relay_attempts VALUES (?,?,?,?,?,?)',
+                   (window_id, job_id, next_no, pool, now_ms,
+                    now_ms + timeout_ms))
+        return AttemptPermit(window_id, job_id, pool, next_no, now_ms,
+                             now_ms + timeout_ms)
+
+    def poll_attempt(self, window_id, pool, now_ms):
+        """Claim the next attempt for one pool, or return ``None`` when idle.
+
+        ``pool=None`` selects bridge tickets; a pool name selects that pool's
+        revealed tickets.  A still-valid unreported attempt is handed back
+        unchanged to a replacement worker; an expired unreported one is first
+        decided as ``timeout`` at its expiry instant.  Otherwise the ticket
+        with the smallest ``(claimable_ms, job_id)`` that can still run a
+        full timeout before its request deadline is opened at ``now_ms``.
+        """
+        self._check_window_id(window_id)
+        if pool is not None and not Policies._valid_name(pool):
+            raise ValueError('pool must be None or a registered pool name')
+        self._check_now(now_ms)
+        tickets = self._load_pool_tickets(window_id, pool)
+        with self._receipts(write=True) as db:
+            permit = self._settle_in_flight(db, window_id, pool, now_ms)
+            if permit is not None:
+                return permit
+            return self._claim_next(db, window_id, pool, tickets, now_ms)
+
+    def finish_attempt(self, permit, now_ms, result, *, after_target_commit=None):
+        """Record a worker report for a claimed permit.
+
+        ``result`` is ``delivered`` or ``retryable``; the actually recorded
+        result string is returned.  A new report is accepted only inside
+        ``[permit.opened_ms, permit.expires_ms)``.  Replaying the same permit
+        with the same result returns the recorded result and keeps the first
+        result time; a different result for a decided permit raises
+        ``RelayRuntimeError('result_conflict')``, and a permit already
+        decided as ``timeout`` raises ``RelayRuntimeError('attempt_expired')``.
+        ``after_target_commit`` runs once, after the receipts commit and
+        before returning, only when this call newly records a result.
+        """
+        if not isinstance(permit, AttemptPermit):
+            raise ValueError('permit must be an AttemptPermit from poll_attempt')
+        self._check_window_id(permit.window_id)
+        if not Policies._valid_name(permit.job_id):
+            raise ValueError('permit.job_id must be a string of 1 to 128 UTF-8 bytes')
+        if permit.pool is not None and not Policies._valid_name(permit.pool):
+            raise ValueError('permit.pool must be None or a valid pool name')
+        if (type(permit.attempt_no) is not int
+                or not 1 <= permit.attempt_no <= _MAX_ATTEMPT_RESULTS):
+            raise ValueError('permit.attempt_no must be an integer from 1 to 101')
+        if (not Policies._valid_ms(permit.opened_ms)
+                or not Policies._valid_ms(permit.expires_ms)):
+            raise ValueError('permit times must be integers from 0 to 2**53-1')
+        self._check_now(now_ms)
+        if result not in ('delivered', 'retryable'):
+            raise ValueError('result must be "delivered" or "retryable"')
+        if after_target_commit is not None and not callable(after_target_commit):
+            raise ValueError('after_target_commit must be callable')
+        committed = False
+        with self._receipts(write=True) as db:
+            attempt = db.execute(
+                'SELECT pool, opened_ms, expires_ms FROM relay_attempts '
+                'WHERE window_id=? AND job_id=? AND attempt_no=?',
+                (permit.window_id, permit.job_id, permit.attempt_no)).fetchone()
+            if (attempt is None or attempt[0] != permit.pool
+                    or attempt[1] != permit.opened_ms
+                    or attempt[2] != permit.expires_ms):
+                raise RelayRuntimeError('invalid_permit')
+            receipt = db.execute(
+                'SELECT result FROM relay_receipts '
+                'WHERE window_id=? AND job_id=? AND attempt_no=?',
+                (permit.window_id, permit.job_id, permit.attempt_no)).fetchone()
+            if receipt is not None:
+                if receipt[0] == 'timeout':
+                    raise RelayRuntimeError('attempt_expired')
+                if receipt[0] == result:
+                    # Replay of a recorded report: original result stands, no
+                    # new commit, no hook, no effect on later permits.
+                    return result
+                raise RelayRuntimeError('result_conflict')
+            if now_ms < permit.opened_ms:
+                raise ValueError('report time precedes the permit open time')
+            if now_ms >= permit.expires_ms:
+                raise RelayRuntimeError('attempt_expired')
+            db.execute('INSERT INTO relay_receipts VALUES (?,?,?,?,?)',
+                       (permit.window_id, permit.job_id, permit.attempt_no,
+                        result, now_ms))
+            committed = True
+        if committed and after_target_commit is not None:
+            # The receipt is already committed, so another process can read
+            # it (and keep claiming) while this hook runs.
+            after_target_commit()
+        return result
+
+    def delivery_state(self, window_id, job_id):
+        """Return ``(state, attempts_started)`` for one ticketed job.
+
+        ``state`` is ``scheduled``, ``in_flight``, ``retry_wait``,
+        ``delivered``, or ``exhausted``.  Only committed receipts and
+        decisions made while claiming are reflected; the query itself never
+        advances time.
+        """
+        self._check_window_id(window_id)
+        if not Policies._valid_name(job_id):
+            raise ValueError('job_id must be a string of 1 to 128 UTF-8 bytes')
+        with self.station._db() as db:
+            if db.execute('SELECT 1 FROM launch_windows WHERE window_id=?',
+                          (window_id,)).fetchone() is None:
+                raise RelayRuntimeError('unknown_window')
+            ticket = db.execute(
+                'SELECT j.timeout_seconds, j.retries, j.jitter_ms, j.deadline_ms '
+                'FROM launch_tickets t '
+                'JOIN launch_jobs j ON j.window_id=t.window_id AND j.job_id=t.job_id '
+                'WHERE t.window_id=? AND t.job_id=?', (window_id, job_id)).fetchone()
+            if ticket is None:
+                raise RelayRuntimeError('ticket_unavailable')
+        timeout_seconds, retries, jitter_ms, deadline_ms = ticket
+        with self._receipts() as db:
+            attempts = [row[0] for row in db.execute(
+                'SELECT attempt_no FROM relay_attempts '
+                'WHERE window_id=? AND job_id=? ORDER BY attempt_no',
+                (window_id, job_id))]
+            receipts = {attempt_no: (result, decided_at)
+                        for attempt_no, result, decided_at in db.execute(
+                            'SELECT attempt_no, result, decided_at_ms '
+                            'FROM relay_receipts WHERE window_id=? AND job_id=?',
+                            (window_id, job_id))}
+            exhausted = db.execute(
+                'SELECT 1 FROM relay_exhausted WHERE window_id=? AND job_id=?',
+                (window_id, job_id)).fetchone() is not None
+        started = len(attempts)
+        if any(result == 'delivered' for result, _ in receipts.values()):
+            return ('delivered', started)
+        if exhausted:
+            return ('exhausted', started)
+        if not attempts:
+            return ('scheduled', 0)
+        last_receipt = receipts.get(attempts[-1])
+        if last_receipt is None:
+            return ('in_flight', started)
+        if started >= 1 + retries:
+            return ('exhausted', started)
+        wait = jitter_ms if jitter_ms is not None else timeout_seconds * 1000
+        if last_receipt[1] + wait + timeout_seconds * 1000 > deadline_ms:
+            return ('exhausted', started)
+        return ('retry_wait', started)
 
