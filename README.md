@@ -133,3 +133,71 @@ try:
 except PolicySnapshotError:
     print('snapshot released')  # released IDs can no longer be read
 ```
+
+## 维护窗口的承诺与发起票 (`open_launch_window` / `admit_launches` / `dispatch_bridge` / `reveal_launch_outcome`)
+
+分站在更换 relay worker 前登记一个维护窗口，登记两张容量日历：`planned` 与
+`rollback` 各最多 128 个 `(start_ms, pool, capacity)`，时刻都必须晚于桥接波次。
+另有一个所有桥接请求共用的临时 worker 波次，容量 0–1024。
+
+- `open_launch_window(window_id, bridge_at_ms, bridge_capacity, pools, *, planned, rollback)`
+  登记窗口；同一分站最多保留 32 个窗口，重复 ID 抛 `window_exists`。
+- `admit_launches(window_id, offers)` 在一个 SQLite 事务里检查并提交整批。
+  每个请求按接收时冻结的本站 `CurrentPolicy` 计算预留毫秒：
+  `(1 + retries) * timeout_seconds * 1000 + retries * jitter_ms`，其中
+  `jitter_ms` 为 `None` 时用 `timeout_seconds * 1000`。只有
+  `start_ms >= ready_ms` 且 `start_ms + reserve_ms <= deadline_ms` 的波次可发起。
+  一组请求必须存在同一组桥接发起项：剩余请求在 `planned` 和 `rollback` 两张日历
+  下都能各占一个符合时间与池资格的名额。两种结果各自拿不同池、不同时刻也允许，
+  但延期的请求集合必须相同；做不到就整批回滚并抛
+  `LaunchWindowError('insufficient_guarantee')`，原承诺与接收顺序完整保留，失败
+  批次里的 ID 可以重新提交。每个窗口最多承诺 1024 项。
+- `dispatch_bridge(window_id)` 在保持两结果仍可交付的前提下尽量多发桥接票；
+  数量相同的方案里取接收位置字典序最靠前的一组（即跳过可在两结果下延期的较早
+  请求，优先保住无法延期的请求）。成功后窗口关闭接收，空结果也算成功。
+- `reveal_launch_outcome(window_id, outcome)` 为剩余的每个已承诺请求在实际日历
+  上分配一个具体的 `(start_ms, pool)`，票按 `(start_ms, pool, job_id)` 排序返回。
+  同一窗口两种结果并发揭示时只有第一个提交点生效，另一个抛 `outcome_conflict`。
+  桥接票与两阶段出票结果都落库，另开进程重开数据库后可用同样的调用取回原票。
+
+```python
+import tempfile
+from pathlib import Path
+from compat_store import CurrentPolicy, LaunchWindowError, Policies
+
+# relay 预留 (1 + 1) * 1000 + 1 * 1000 = 3000 ms。
+with tempfile.TemporaryDirectory() as tmp:
+    station = Policies(Path(tmp) / 'station.db')
+    station.write_current('relay', CurrentPolicy(1, 1, None))
+    station.open_launch_window(
+        'cutover', bridge_at_ms=1000, bridge_capacity=1,
+        pools=['east', 'west'],
+        planned=[(2000, 'east', 2)],
+        rollback=[(2000, 'west', 2)])
+
+    station.admit_launches('cutover', [
+        ('head', 'relay', 1000, 5000, ['east', 'west']),
+        ('early', 'relay', 1000, 4000, ['east', 'west'])])
+
+    # 截止时间太紧、单独靠未来波次无法同时容纳时，整批会被拒绝。
+    try:
+        station.admit_launches('cutover', [
+            ('new', 'relay', 1000, 4000, ['east', 'west'])])
+    except LaunchWindowError as exc:
+        assert exc.reason == 'insufficient_guarantee'
+        # 放宽条件（例如中心快照把显式等待改成 0）后用同一个 ID 重试即可。
+        station.write_current('relay', CurrentPolicy(1, 1, 0))
+        station.admit_launches('cutover', [
+            ('new', 'relay', 1000, 4000, ['east', 'west'])])
+
+    bridge = station.dispatch_bridge('cutover')
+    # 桥接票 pool 为 None，start_ms 等于桥接波次时间，并按接收顺序返回。
+    assert [ticket[0] for ticket in bridge] == ['early']
+
+    future = station.reveal_launch_outcome('cutover', 'planned')
+    # 剩余请求拿到具体的池与发起时间，且仍携带接收时冻结的策略。
+    assert sorted(ticket[0] for ticket in future) == ['head', 'new']
+```
+
+完整的中文验收演示（含 1024 项大容量日历的计时与容量核对）见
+`python3 launch_window_demo.py`。
