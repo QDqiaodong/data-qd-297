@@ -18,6 +18,15 @@ the station database with a second SQLite file of delivery receipts.  Relay
 workers can be replaced mid-attempt: a result committed by a process that
 then dies is already visible to its replacement, and reporting never needs
 the station database.
+
+A station can also rehearse fully-failing traffic with
+:meth:`Policies.inspect_retry_pressure`, which reports the exact retry count
+starting at each probe millisecond under one committed policy view, and then
+:meth:`Policies.apply_retry_rollout`, which enables the longest ordered
+cohort prefix from a central snapshot whose retry pressure stays within the
+uplink budget of every drill probe.  Pressure is computed with integer
+arithmetic over retry lanes rather than a materialized millisecond timeline,
+so multi-thousand-burst drills stay small and fast.
 """
 import json
 import os
@@ -158,6 +167,35 @@ class PolicySnapshotRejected(Exception):
         self.service = service
         self.reason = reason
         super().__init__(f'{service}: {reason}')
+
+
+# Retry-pressure drills and uplink-bounded rollout share these input bounds.
+MAX_ROLLOUT_COHORTS = 8
+MAX_ROLLOUT_SERVICES = 1024
+MAX_DRILLS = 4
+MAX_DRILL_BURSTS = 8192
+MAX_DRILL_PROBES = 128
+MAX_BURST_LENGTH_MS = 86_400_000
+MAX_ARRIVALS_PER_MS = 1024
+MAX_UPLINK_BUDGET = 2 ** 40
+
+MISSING_CURRENT_POLICY = 'missing_current_policy'
+NO_SAFE_PREFIX = 'no_safe_prefix'
+
+
+class RetryRolloutError(Exception):
+    """A retry-pressure drill or rollout request cannot be served.
+
+    ``reason`` is ``missing_current_policy`` (a drill or candidate service has
+    no committed policy at this station; ``service`` is the first missing name
+    in sorted order) or ``no_safe_prefix`` (no non-empty cohort prefix keeps
+    every drill probe within its uplink budget; ``service`` is ``None``).
+    """
+
+    def __init__(self, reason, service=None):
+        self.reason = reason
+        self.service = service
+        super().__init__(f'{reason}: {service}')
 
 
 class Policies:
@@ -536,6 +574,268 @@ class Policies:
                 raise PolicySnapshotRejected(service, TARGET_REQUIRES_JITTER) from exc
             raise
         return len(limits)
+
+    # --- retry-pressure drills and uplink-bounded rollouts ------------
+    #
+    # A drill replays fully-failing traffic against one committed policy view.
+    # Every first send at integer millisecond m starts ``retries`` further
+    # attempts at m + step, m + 2*step, ..., m + retries*step, where
+    # step = timeout*1000 plus the configured wait cap (an explicit jitter, or
+    # a whole timeout when the jitter is unconfigured; explicit 0 waits none).
+    # Counting the retries that start exactly at a probe millisecond is pure
+    # integer arithmetic, so an 8,192-burst drill never materializes a
+    # millisecond-by-millisecond timeline.
+
+    @staticmethod
+    def _retry_step(policy):
+        timeout_ms = policy.timeout_seconds * 1000
+        wait = timeout_ms if policy.jitter_ms is None else policy.jitter_ms
+        return timeout_ms + wait
+
+    @staticmethod
+    def _load_named_policies(db, services):
+        """Committed policies for ``services`` via chunked ``IN`` queries.
+
+        Chunking keeps every statement under the 999-parameter bound of the
+        oldest SQLite builds this module supports.
+        """
+        policies = {}
+        names = tuple(services)
+        for offset in range(0, len(names), 900):
+            chunk = names[offset:offset + 900]
+            placeholders = ','.join('?' for _ in chunk)
+            rows = db.execute(
+                'SELECT service, timeout_seconds, retries, jitter_ms FROM policies '
+                f'WHERE service IN ({placeholders})', chunk).fetchall()
+            for service, timeout, retries, jitter in rows:
+                policies[service] = CurrentPolicy(timeout, retries, jitter)
+        return policies
+
+    @staticmethod
+    def _validate_bursts(bursts):
+        if not isinstance(bursts, (list, tuple)) or not 1 <= len(bursts) <= MAX_DRILL_BURSTS:
+            raise ValueError('bursts must be a list or tuple of 1 to 8192 entries')
+        validated = []
+        for burst in bursts:
+            if not isinstance(burst, (list, tuple)) or len(burst) != 4:
+                raise ValueError('each burst must be (service, start_ms, end_ms, '
+                                 'arrivals_per_ms)')
+            service, start_ms, end_ms, arrivals = burst
+            if not isinstance(service, str) or not service or type(service) is bool:
+                raise ValueError('burst service must be a non-empty string')
+            if not Policies._valid_ms(start_ms) or not Policies._valid_ms(end_ms):
+                raise ValueError('burst times must be integers from 0 to 2**53-1')
+            if end_ms - start_ms < 1 or end_ms - start_ms > MAX_BURST_LENGTH_MS:
+                raise ValueError('burst length must be from 1 to 86400000 milliseconds')
+            if type(arrivals) is not int or not 1 <= arrivals <= MAX_ARRIVALS_PER_MS:
+                raise ValueError('arrivals_per_ms must be an integer from 1 to 1024')
+            validated.append((service, start_ms, end_ms, arrivals))
+        return validated
+
+    @staticmethod
+    def _validate_probes(probes_ms):
+        if not isinstance(probes_ms, (list, tuple)) or not 1 <= len(probes_ms) <= MAX_DRILL_PROBES:
+            raise ValueError('probes_ms must be a list or tuple of 1 to 128 entries')
+        seen = set()
+        for probe in probes_ms:
+            if not Policies._valid_ms(probe):
+                raise ValueError('probe times must be integers from 0 to 2**53-1')
+            if probe in seen:
+                raise ValueError('probes_ms must not repeat a probe millisecond')
+            seen.add(probe)
+        return list(probes_ms)
+
+    @staticmethod
+    def _retry_pressure(bursts, probes_ms, policies):
+        """Retry count per probe, summing every burst that starts one there."""
+        counts = [0] * len(probes_ms)
+        for service, start_ms, end_ms, arrivals in bursts:
+            policy = policies[service]
+            retries = policy.retries
+            if retries <= 0:
+                continue
+            step = Policies._retry_step(policy)
+            for index, probe_ms in enumerate(probes_ms):
+                high = (probe_ms - start_ms) // step
+                if high <= 0:
+                    continue
+                low = (probe_ms - end_ms) // step + 1
+                if low < 1:
+                    low = 1
+                if high > retries:
+                    high = retries
+                if high >= low:
+                    counts[index] += arrivals * (high - low + 1)
+        return tuple(counts)
+
+    def inspect_retry_pressure(self, bursts, probes_ms):
+        """Replay fully-failing traffic against this station's committed view.
+
+        Returns one retry-count tuple aligned with ``probes_ms``.  First sends
+        are never counted; only retries that actually start at each probed
+        millisecond are summed across all bursts, including overlapping ones
+        and duplicate input entries.  A burst naming a service with no
+        committed local policy raises
+        ``RetryRolloutError('missing_current_policy')`` carrying the first
+        missing service in name order.
+        """
+        bursts = self._validate_bursts(bursts)
+        probes_ms = self._validate_probes(probes_ms)
+        services = tuple(dict.fromkeys(service for service, *_ in bursts))
+        with self._db() as db:
+            policies = self._load_named_policies(db, services)
+        missing = sorted(service for service in services if service not in policies)
+        if missing:
+            raise RetryRolloutError(MISSING_CURRENT_POLICY, missing[0])
+        return self._retry_pressure(bursts, probes_ms, policies)
+
+    def apply_retry_rollout(self, source, snapshot_id, limits, cohorts, drills):
+        """Enable the longest safe cohort prefix from another center library.
+
+        Candidate policies come from the frozen ``snapshot_id`` in ``source``
+        and pass the same existence, strict-phase, and per-service waiting
+        budget checks as :meth:`apply_policy_snapshot`; their
+        :class:`PolicySnapshotError` / :class:`PolicySnapshotRejected`
+        semantics and priority are unchanged.  Cohort and drill services must
+        already hold a local policy.  For each non-empty prefix from longest
+        to shortest, prefix services run the frozen policies and every other
+        drill service keeps its local policy; a prefix is safe only when every
+        drill probe stays within its uplink budget.  The first safe prefix is
+        installed atomically and returned as ``(enabled, loads)``.  No safe
+        prefix raises ``RetryRolloutError('no_safe_prefix')`` and changes
+        nothing.
+        """
+        if not isinstance(source, Policies) or source is self:
+            raise ValueError('source must be a different Policies instance')
+        self._check_snapshot_id(snapshot_id)
+        if not isinstance(limits, Mapping) or not 1 <= len(limits) <= MAX_ROLLOUT_SERVICES:
+            raise ValueError('limits must map 1 to 1024 service names to budgets')
+        for service, budget in limits.items():
+            if not isinstance(service, str) or not service:
+                raise ValueError('limits keys must be non-empty service names')
+            if type(budget) is not int or not 0 <= budget <= _MAX_BUDGET_MS:
+                raise ValueError('limits values must be integers from 0 to 723600000')
+        if not isinstance(cohorts, (list, tuple)) or not 1 <= len(cohorts) <= MAX_ROLLOUT_COHORTS:
+            raise ValueError('cohorts must be a list or tuple of 1 to 8 non-empty groups')
+        ordered_services, seen_services = [], set()
+        for cohort in cohorts:
+            if not isinstance(cohort, (list, tuple)) or not cohort:
+                raise ValueError('each cohort must be a non-empty list or tuple of services')
+            for service in cohort:
+                if not isinstance(service, str) or not service:
+                    raise ValueError('cohort services must be non-empty strings')
+                if service in seen_services:
+                    raise ValueError(f'duplicate cohort service: {service!r}')
+                seen_services.add(service)
+                ordered_services.append(service)
+        if len(ordered_services) > MAX_ROLLOUT_SERVICES:
+            raise ValueError('cohorts must name at most 1024 services in total')
+        if seen_services != set(limits):
+            raise ValueError('cohort services must equal the limits keys exactly')
+        if not isinstance(drills, (list, tuple)) or not 1 <= len(drills) <= MAX_DRILLS:
+            raise ValueError('drills must be a list or tuple of 1 to 4 entries')
+        prepared_drills = []
+        total_bursts = 0
+        for drill in drills:
+            if not isinstance(drill, (list, tuple)) or len(drill) != 3:
+                raise ValueError('each drill must be (bursts, probes_ms, budgets)')
+            bursts, probes_ms, budgets = drill
+            bursts = self._validate_bursts(bursts)
+            probes_ms = self._validate_probes(probes_ms)
+            if not isinstance(budgets, (list, tuple)) or len(budgets) != len(probes_ms):
+                raise ValueError('budgets must align one-to-one with probes_ms')
+            for budget in budgets:
+                if type(budget) is not int or not 0 <= budget <= MAX_UPLINK_BUDGET:
+                    raise ValueError('uplink budgets must be integers from 0 to 2**40')
+            prepared_drills.append((bursts, probes_ms, tuple(budgets)))
+            total_bursts += len(bursts)
+        if total_bursts > MAX_DRILL_BURSTS:
+            raise ValueError('drills may contain at most 8192 bursts in total')
+
+        # Page the frozen center view through the existing snapshot contract,
+        # keeping its PolicySnapshotError behavior unchanged.
+        frozen = {}
+        after = None
+        while len(frozen) < len(limits):
+            page = source.read_policy_snapshot(snapshot_id, after=after, limit=256)
+            if not page:
+                break
+            for service, policy in page:
+                if service in limits:
+                    frozen[service] = policy
+            after = page[-1][0]
+
+        drill_services = {service for bursts, _probes, _budgets in prepared_drills
+                          for service, *_ in bursts}
+        with self._db(write=True) as db:
+            strict = bool(db.execute('SELECT strict FROM policies_migration WHERE id=1')
+                          .fetchone()[0])
+            wanted = set(ordered_services) | drill_services
+            local = self._load_named_policies(db, tuple(wanted))
+
+            # Existing load rules, in name order and with the original
+            # rejection priority: missing snapshot, strict jitter, budget.
+            for service in sorted(limits):
+                policy = frozen.get(service)
+                if policy is None:
+                    raise PolicySnapshotRejected(service, MISSING_SERVICE)
+                if strict and policy.jitter_ms is None:
+                    raise PolicySnapshotRejected(service, TARGET_REQUIRES_JITTER)
+                if self._reserve_ms(policy) > limits[service]:
+                    raise PolicySnapshotRejected(service, BUDGET_EXCEEDED)
+
+            missing = sorted(service for service in wanted if service not in local)
+            if missing:
+                raise RetryRolloutError(MISSING_CURRENT_POLICY, missing[0])
+
+            # Every evaluation uses exactly this committed local view, so the
+            # installed prefix matches what was proven safe.
+            prefix_sizes = []
+            running = 0
+            for cohort in cohorts:
+                running += len(cohort)
+                prefix_sizes.append(running)
+            drill_service_sets = [{entry[0] for entry in bursts}
+                                  for bursts, _probes, _budgets in prepared_drills]
+
+            chosen = None
+            chosen_loads = None
+            for size in reversed(prefix_sizes):
+                enabled = tuple(ordered_services[:size])
+                prefix_set = set(enabled)
+                loads = []
+                safe = True
+                for drill_index, (bursts, probes_ms, budgets) in enumerate(prepared_drills):
+                    view = {service: (frozen[service] if service in prefix_set
+                                      else local[service])
+                            for service in drill_service_sets[drill_index]}
+                    pressure = self._retry_pressure(bursts, probes_ms, view)
+                    if any(pressure[index] > budgets[index]
+                           for index in range(len(probes_ms))):
+                        safe = False
+                        break
+                    loads.append(pressure)
+                if safe:
+                    chosen, chosen_loads = enabled, tuple(loads)
+                    break
+            if chosen is None:
+                raise RetryRolloutError(NO_SAFE_PREFIX, None)
+
+            service = None
+            try:
+                for service in chosen:
+                    policy = frozen[service]
+                    db.execute('INSERT INTO policies VALUES (?,?,?,?) '
+                               'ON CONFLICT(service) DO UPDATE SET '
+                               'timeout_seconds=excluded.timeout_seconds, '
+                               'retries=excluded.retries, jitter_ms=excluded.jitter_ms',
+                               (service, policy.timeout_seconds, policy.retries,
+                                policy.jitter_ms))
+            except sqlite3.IntegrityError as exc:
+                if self._strict_failure(exc):
+                    raise PolicySnapshotRejected(service, TARGET_REQUIRES_JITTER) from exc
+                raise
+        return chosen, chosen_loads
 
     # --- maintenance launch windows -----------------------------------
     #

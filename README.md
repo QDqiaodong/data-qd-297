@@ -285,3 +285,93 @@ with tempfile.TemporaryDirectory() as tmp:
 回报——回报只写接收库；同样，等待接收库写锁或执行回报钩子的进程不会
 占住分站库的写锁。完整的验收演示（含 worker 进程被杀后的接续与两种锁
 场景）见 `python3 relay_runtime_demo.py`。
+
+## 故障演练与按上联预算启用重试策略
+
+中心下发的新策略可以按业务组前缀灰度启用。启用前先做全失败故障演练：
+`station.inspect_retry_pressure(bursts, probes_ms)` 读取本站同一个已提交
+策略视图，返回与 `probes_ms` 逐项对齐的重试次数元组。每段流量
+`(service, start_ms, end_ms, arrivals_per_ms)` 表示区间
+`[start_ms, end_ms)` 内每个整数毫秒有 `arrivals_per_ms` 次首次发送；
+演练假设每次发送都在跑满 timeout 后失败，第一次重试在
+`m + step_ms` 启动、此后每隔 `step_ms` 再启动一次，共 `retries` 次，其中
+`step_ms = timeout_seconds * 1000 + 等待上限`，`jitter_ms=None` 的等待
+上限再取一个 timeout，显式 `0` 则不等。首次发送不计重试，只统计探针
+那一毫秒实际启动的重试，重叠流量和重复输入项各自相加；重试可以落在
+到达区间结束之后。本站缺少流量对应服务的已提交策略时抛
+`RetryRolloutError('missing_current_policy')`，`service` 为按名排序的
+首个缺失服务。
+
+`station.apply_retry_rollout(source, snapshot_id, limits, cohorts, drills)`
+只接受另一个中心库 `source` 中冻结的 `snapshot_id`。`cohorts` 是 1–8 个
+有序非空服务组，展开后恰好等于 `limits` 的键（合计 1–1024 个互不重复
+服务）。候选策略先按 `apply_policy_snapshot` 的既有规则校验存在性、
+严格阶段与各自等待预算，沿用 `PolicySnapshotError` 与
+`PolicySnapshotRejected` 的含义、属性和优先级；候选服务和演练服务在
+本站都必须已有旧策略，否则同样以 `missing_current_policy` 拒绝。
+`drills` 含 1–4 项 `(bursts, probes_ms, budgets)`，合计最多 8,192 段
+流量，`budgets` 与探针逐项对齐（每项 0 至 `2**40`，整数不接受布尔值），
+各场演练独立计量、余量不能互借。
+
+从最长到最短逐个评估非空前缀：前缀内服务用中心快照策略，其余服务
+（包括演练里的非候选服务）继续用本站旧策略产生重试；只有所有演练的
+所有探针压力都不超过各自预算，该前缀才可启用。短前缀超预算不代表长
+前缀也超预算，因此每个前缀都独立评估。选中的前缀在一个事务里原子
+安装，返回 `(enabled, loads)`：`enabled` 是按业务组顺序展开的服务名
+元组，`loads` 是安装后按演练顺序排列的各探针压力元组。没有任何非空
+前缀安全时抛 `RetryRolloutError('no_safe_prefix')`（`service=None`），
+本站保持不变。其他类型或范围错误一律是 `ValueError`。
+
+```python
+import tempfile
+from pathlib import Path
+from compat_store import CurrentPolicy, Policies, RetryRolloutError
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    center = Policies(root / 'center.db')
+    station = Policies(root / 'station.db')
+    # 本站旧策略与中心快照策略的 step 不同。
+    station.write_current('edge-a', CurrentPolicy(1, 1, 0))      # 旧 step 1000
+    station.write_current('edge-b', CurrentPolicy(1, 1, 1000))   # 旧 step 2000
+    center.write_current('edge-a', CurrentPolicy(1, 1, 1000))    # 新 step 2000
+    center.write_current('edge-b', CurrentPolicy(1, 1, 0))       # 新 step 1000
+    snapshot_id = center.start_policy_snapshot()
+
+    # edge-a 于 1000、edge-b 于 2000 各首发一次，全失败，观察三个时刻。
+    bursts = [('edge-a', 1000, 1001, 1), ('edge-b', 2000, 2001, 1)]
+    probes = [2000, 3000, 4000]
+    print('baseline pressure:', station.inspect_retry_pressure(bursts, probes))
+    # (1, 0, 1): 旧策略下 edge-a 在 2000、edge-b 在 4000 各重试一次。
+
+    cohorts = [['edge-a'], ['edge-b']]
+    limits = {'edge-a': 723_600_000, 'edge-b': 723_600_000}
+    # 每个探针只接受一次重试。全启用时两次重试都落在 3000 而撞车；
+    # 只启用第一组时两服务的重试分别落在 3000 和 4000，安全。
+    enabled, loads = station.apply_retry_rollout(
+        center, snapshot_id, limits, cohorts,
+        [(bursts, probes, (1, 1, 1))])
+    print('enabled:', enabled)          # ('edge-a',)
+    print('loads:', loads)              # ((0, 1, 1),)
+    reader = Policies(root / 'station.db')   # 独立分站连接核对
+    print(reader.read_current('edge-a'))     # CurrentPolicy(1, 1, 1000) 已启用
+    print(reader.read_current('edge-b'))     # CurrentPolicy(1, 1, 1000) 旧策略保留
+
+    # 预算收紧到任何前缀都放不下时，整批暂缓且本站不变。
+    try:
+        station.apply_retry_rollout(
+            center, snapshot_id, limits, cohorts,
+            [(bursts, probes, (0, 0, 0))])
+    except RetryRolloutError as exc:
+        print('deferred:', exc.reason)       # no_safe_prefix
+```
+
+大规模全失败演练（8,192 段各持续一天、每发送 100 次重试、128 个探针，
+两个相距 `10**12` 毫秒的时段，覆盖显式 `0` 与 `None`）在 96 MiB 进程
+地址空间上限内运行、全程约一秒，并对空探针、到达边界、流量重叠和
+重试尾部逐一做精确计数核对：
+
+```sh
+ulimit -v 98304   # 96 MiB
+python3 -I retry_rollout_demo.py
+```
