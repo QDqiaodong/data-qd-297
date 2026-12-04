@@ -375,3 +375,206 @@ with tempfile.TemporaryDirectory() as tmp:
 ulimit -v 98304   # 96 MiB
 python3 -I retry_rollout_demo.py
 ```
+
+## 事故隔离：用探测观测界定故障并停止受隔离池发许可 (`RelayIncident`)
+
+多个分站的 relay 共用一部分上联链路。值班员拿到各站路径探测结果时，
+`RelayIncident` 先用**一个已提交的探测批次**枚举与观测相容的故障集合
+（链路段位掩码，故障段数不超过 `max_faults`），再让值班员提交一次
+`(station, pool)` 隔离；接受前逐集合核对保护余量，接受后把每个目标池的
+生效标记持久化到独立控制库，已启动的 `RelayRuntime` worker 在领取事务内
+读到标记即返回 `None`，不再发放或返回许可。控制库是独立的本地 SQLite
+文件，可由另一个管理进程重开；一次事故只接受一组目标，接受后固定修订号
+与目标集合，新探测批次不会自动解除隔离。
+
+### 拓扑登记与诊断
+
+- `RelayIncident(control_path)`：`control_path` 是本场事故的控制库，
+  与各分站的 station/receipts 两份库互不相同；另一个进程用同一路径重开
+  即可继续。
+- `configure(stations, segments, lanes, minimums, max_faults)` 登记一次
+  拓扑，成功后再配置抛 `RelayIncidentError('already_configured')`：
+  - `stations`：站名 → `(station_path, receipts_path)`，全部文件路径
+    互不相同（1–8 站）。
+  - `segments`：1–64 个受监测链路段名。
+  - `lanes`：1–96 项 `(station, pool, group, path)`；同一
+    `(station, pool, group)` 只出现一次；`pool` 是真实 worker 调用的
+    池名，`None` 表示桥接池；每站最多 4 个有名称池加一个 `None` 池；
+    `path` 是 1–16 个互异的已登记段，顺序不影响判断。每条 lane 是该组
+    在该站该池单独保留的一份通行能力。
+  - `minimums`：键恰好是 lane 中出现的全部组（最多 8 组），值为该组至少
+    保留的健康 lane 数（0 到该组 lane 总数，整数且不接受布尔）。
+  - `max_faults`：1–4 且不超过段数。任何结构/范围错误抛 `ValueError`。
+- `record_observations(reports)` 用完整批次替换上一批，返回从 1 开始递增
+  的修订号（整数，最大 `2**53-1`）。每条报告为
+  `(observer, probe_id, path, result)`：`observer` 必须是登记站；
+  `result` 为 `pass`/`fail`/`unknown`；同批 `(observer, probe_id)` 唯一；
+  批次最多 256 条且可以为空。相容条件逐集合判定：每条 `pass` 路径不含
+  故障段，每条 `fail` 路径至少含一个故障段；`unknown` 与缺报不排除任何
+  集合。
+- `inspect()` 返回 `(revision, labels)`，`labels` 以
+  `(station, pool, group)` 为键：某 lane 在**每个**相容集合下都连通为
+  `up`，都不连通为 `down`，其余为 `uncertain`。没有相容集合时抛
+  `RelayIncidentError('inconsistent_evidence')`，矛盾观测不会被解释成
+  确定健康或故障。
+
+### 隔离提交与 `applying` 推进
+
+`isolate(revision, targets)` 的 `targets` 是非空、不重复、最多 40 项的
+`(station, pool)` 序列（只能选 lane 中登记的池；顺序不影响身份）。
+新请求按固定顺序检查：已有动作 → 探测批存在且 `revision` 为当前修订
+（否则 `evidence_unavailable` / `stale_revision`）→ 存在相容集合
+（否则 `inconsistent_evidence`）→ 每个目标池至少有一条 `down` lane
+（否则 `target_not_down`）→ 保护余量（否则 `protection_unmet`）。
+
+保护判断把**整个目标池的所有 lane** 从余量中扣除，再对每个相容故障集合
+按服务组精确计数其他池中仍连通的 lane；每个受保护组在每个集合下都必须
+达到 `minimums`。不同集合可以由不同 lane 满足下限，因此既不能只数
+`up` lane，也不能把 `uncertain` lane 当作同时中断或同时成功。
+
+- 一次事故至多一个动作。重提同一修订号与同一目标集合（逆序也算）会
+  取回或推进原动作，即使此后已提交新观测；不同请求在已有动作时抛
+  `isolation_exists`。
+- `isolate` 与 `advance_isolation()` 都返回 `(state, guarded)`：
+  `state` 为 `applying` 或 `active`；`guarded` 是本次返回时**已确认
+  生效**的无重复 `(station, pool)` 元组，按站名、池名排序，`None` 排在
+  池名之前。只有全部目标生效才返回 `active`。没有已接受动作时
+  `advance_isolation()` 抛 `no_isolation`；重开控制库后可继续未完成
+  动作。
+- 生效协议以**该站接收库的写锁**为线性化点：生效方以非阻塞方式取得
+  接收库 `BEGIN IMMEDIATE`，持锁期间把控制库中的目标标记提交为有效；
+  锁被其他领取或外部持锁者占有时该目标保持 pending，`isolate` 先让其他
+  目标生效并返回 `applying`，管理动作绝不等待另一站的接收库锁。已生效
+  池立即停止出许可；未生效池仍按原契约工作。管理进程退出或另一站失败
+  都不会让已生效目标重新放行（标记在控制库中持久提交）。
+
+### Worker 接入
+
+已登记站的 worker 用成对新参数启动（旧的两参数构造继续在未接入事故的站
+工作）：
+
+```python
+incident = RelayIncident('incident.db')          # 管理侧已 configure/记录观测
+runtime = RelayRuntime(Policies(station_path), receipts_path,
+                        incident=incident, station_id='north')
+```
+
+`station_id` 必须是登记站，且 `(station.path, receipts_path)` 与
+`configure` 登记的路径对归一化后一致；两个新参数只给其一、`incident`
+类型错误、站未登记或路径不符都抛 `ValueError`。
+
+目标生效后，即使 worker 实例在隔离前已创建，`poll_attempt(window, pool,
+now)` 也会在接收库写事务内复查控制标记并返回 `None`：不结算旧在途许可、
+不新建尝试。因此**等待接收库写锁的领取在锁释放后若发现目标已生效，就不会
+再插入许可**；若标记在锁释放前尚未提交（部分生效），该领取可在池真正被
+隔离前按原规则开出许可。隔离前已开放的 `AttemptPermit` 仍可用
+`finish_attempt` 按原规则回报，接收库回执照常可查，未隔离池的出票、
+冻结与重试策略完全不变；两个库的日志模式均不被修改。
+
+### 可运行例子（临时库）
+
+下面的完整片段（与仓库中的 `relay_incident_example.py` 等价）用临时目录
+演示：探测不全时为什么 `protection_unmet`、补上一条 pass 后为何标签不变
+却可以隔离、以及如何在锁阻塞导致 `applying` 时释放锁并用重开的
+`RelayIncident` 调 `advance_isolation()` 推进到 `active`：
+
+```python
+import sqlite3
+import tempfile
+import threading
+from pathlib import Path
+from compat_store import RelayIncident, RelayIncidentError
+
+SEGMENTS = ['a', 'b', 'c', 'd']
+LANES = [
+    ('north', 'relay', 'ingest', ['a', 'b', 'c']),
+    ('south', 'relay', 'ingest', ['a', 'b', 'c']),
+    ('north', 'relay', 'critical', ['d']),
+    ('south', 'reserve', 'critical', ['a', 'c']),
+    ('west', 'reserve', 'critical', ['b', 'c']),
+]
+MINIMUMS = {'critical': 1, 'ingest': 0}
+TARGETS = [('north', 'relay'), ('south', 'relay')]
+BATCH_BLOCKED = [
+    ('north', 'p1', ['a', 'b', 'c'], 'fail'),
+    ('north', 'p2', ['d'], 'pass'),
+    ('north', 'p3', ['c'], 'unknown'),
+]
+BATCH_SAFE = [
+    ('north', 'p1', ['a', 'b', 'c'], 'fail'),
+    ('north', 'p2', ['d'], 'pass'),
+    ('north', 'p3', ['c'], 'pass'),
+]
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    stations = {
+        'north': (root / 'north' / 'station.db', root / 'north' / 'receipts.db'),
+        'south': (root / 'south' / 'station.db', root / 'south' / 'receipts.db'),
+        'west': (root / 'west' / 'station.db', root / 'west' / 'receipts.db'),
+    }
+    for pair in stations.values():
+        pair[0].parent.mkdir(parents=True, exist_ok=True)
+
+    incident = RelayIncident(root / 'control.db')
+    incident.configure(stations, SEGMENTS, LANES, MINIMUMS, max_faults=1)
+
+    rev1 = incident.record_observations(BATCH_BLOCKED)
+    _, labels = incident.inspect()
+    # north/south 的 ingest=[a,b,c] 在 {a}/{b}/{c} 下都断 -> down；
+    # north critical=[d] 始终连通 -> up；两条 reserve critical 为 uncertain。
+    try:
+        incident.isolate(rev1, TARGETS)
+    except RelayIncidentError as exc:
+        print('first isolation rejected:', exc.reason)  # protection_unmet
+
+    rev2 = incident.record_observations(BATCH_SAFE)  # [c] 改为 pass
+    try:
+        incident.isolate(rev1, TARGETS)              # 旧修订号
+    except RelayIncidentError as exc:
+        print('stale revision rejected:', exc.reason)  # stale_revision
+    state, guarded = incident.isolate(rev2, list(reversed(TARGETS)))
+    print('accepted:', state, guarded)               # active (north/south)
+
+    # applying 处理：持住 north 接收库写锁时 north 无法即时生效。
+    ctrl2 = RelayIncident(root / 'control-applying.db')
+    ctrl2.configure(stations, SEGMENTS, LANES, MINIMUMS, 1)
+    rev = ctrl2.record_observations(BATCH_SAFE)
+    ready, release = threading.Event(), threading.Event()
+
+    def hold_north_lock():
+        conn = sqlite3.connect(stations['north'][1])
+        conn.execute('BEGIN IMMEDIATE')
+        ready.set()
+        release.wait(15)
+        conn.rollback()
+        conn.close()
+
+    holder = threading.Thread(target=hold_north_lock, daemon=True)
+    holder.start()
+    ready.wait(5)
+    print('partial accept:', ctrl2.isolate(rev, TARGETS))
+    # -> ('applying', (('south', 'relay'),))
+    release.set()
+    holder.join(10)
+    reopened = RelayIncident(root / 'control-applying.db')  # 可由另一进程重开
+    print('advance after lock clears:', reopened.advance_isolation())
+    # -> ('active', (('north', 'relay'), ('south', 'relay')))
+```
+
+带真实出票/领取/回报路径与**跨进程管理 + WAL 写锁握手**的完整验收演示
+（含实际拒绝原因、标签、隔离进度、健康池许可和受影响池尝试数输出）：
+
+```sh
+python3 -B relay_incident_example.py   # 上面例子的可运行完整版（含真实 ticket/worker）
+python3 -B relay_incident_demo.py       # 三幕验收：诊断拒绝 / 跨进程锁顺序 / 64 段枚举
+python3 -B -m unittest test_relay_incident -v
+```
+
+`test_relay_incident.py` 覆盖任务验收三条场景：场景一的标签、
+`protection_unmet`/`target_not_down`/`inconsistent_evidence`/
+`stale_revision`、幂等逆序重提与无副作用；场景二用独立管理子进程和
+`LOCK_HOLDER` 子进程验证 `applying` 部分生效、被锁领取的先后顺序、
+`advance_isolation()` 后两池停止发放、原许可可回报、后续票尝试数为 0；
+场景三验证 64 段四组双段故障的 16 个相容集合、无关段 `up`、跨组路径
+`uncertain`，并用独立全枚举预言机对照小拓扑的全部批次标签与隔离判断。

@@ -37,6 +37,7 @@ from collections import deque
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Optional
 
 sys.setrecursionlimit(10000)
@@ -1619,13 +1620,26 @@ class RelayRuntime:
     clocks are caller-supplied milliseconds.
     """
 
-    def __init__(self, station, receipts_path):
+    def __init__(self, station, receipts_path, incident=None, station_id=None):
         if not isinstance(station, Policies):
             raise ValueError('station must be a Policies instance')
         if not isinstance(receipts_path, (str, os.PathLike)):
             raise ValueError('receipts_path must be a filesystem path')
+        # The incident handle and the registered station id are a pair: a
+        # worker is either wired to the accident control plane or runs with
+        # the original two-argument contract.
+        if (incident is None) != (station_id is None):
+            raise ValueError('incident and station_id must be given together')
+        if incident is not None:
+            if not isinstance(incident, RelayIncident):
+                raise ValueError('incident must be a RelayIncident instance')
+            if not Policies._valid_name(station_id):
+                raise ValueError('station_id must be a non-empty UTF-8 name')
+            incident._verify_station_paths(station_id, station.path, receipts_path)
         self.station = station
         self.receipts_path = receipts_path
+        self.incident = incident
+        self.station_id = station_id
         with self._receipts(write=True) as db:
             db.execute('CREATE TABLE IF NOT EXISTS relay_attempts ('
                        'window_id TEXT NOT NULL, job_id TEXT NOT NULL, '
@@ -1641,6 +1655,19 @@ class RelayRuntime:
                        'window_id TEXT NOT NULL, job_id TEXT NOT NULL, '
                        'decided_at_ms INTEGER NOT NULL, '
                        'PRIMARY KEY (window_id, job_id))')
+
+    def _pool_guarded(self, pool):
+        """True once the control plane has confirmed this pool isolated.
+
+        The read happens inside the receipts write transaction, after the
+        claim has acquired the same write lock that an isolation effect
+        holds while publishing its marker.  A claim already waiting on that
+        lock therefore re-checks the marker and never inserts an attempt
+        after the pool was isolated.
+        """
+        if self.incident is None:
+            return False
+        return self.incident.is_effective(self.station_id, pool)
 
     @contextmanager
     def _receipts(self, *, write=False):
@@ -1789,6 +1816,13 @@ class RelayRuntime:
         self._check_now(now_ms)
         tickets = self._load_pool_tickets(window_id, pool)
         with self._receipts(write=True) as db:
+            if self._pool_guarded(pool):
+                # The pool's isolation is confirmed (possibly by another
+                # process while this call waited on the receipts write
+                # lock).  Do not settle the old in-flight permit and do not
+                # open a new attempt; permits issued before the effect remain
+                # reportable through finish_attempt.
+                return None
             permit = self._settle_in_flight(db, window_id, pool, now_ms)
             if permit is not None:
                 return permit
@@ -1913,4 +1947,632 @@ class RelayRuntime:
         if last_receipt[1] + wait + timeout_seconds * 1000 > deadline_ms:
             return ('exhausted', started)
         return ('retry_wait', started)
+
+
+# --- accident isolation (RelayIncident) --------------------------------
+#
+# One incident owns a standalone control SQLite file.  Configuration
+# registers the stations (each with its original station/receipts pair), the
+# monitored link segments, the reserved lanes and the per-group protection
+# minimums.  Probe batches replace the previous batch and carry a monotone
+# revision; every diagnosis and isolation decision enumerates the fault
+# sets (segment bit masks, at most ``max_faults`` segments) compatible with
+# that one committed batch.
+#
+# An accepted isolation fixes its revision and canonical target set.  Each
+# target takes effect by acquiring that station's receipts write lock -- the
+# same lock every claim transaction holds -- and only then publishing its
+# effective marker in the control database.  A claim re-checks the marker
+# inside its own receipts transaction, so claims and effects have a definite
+# order even when the claim is already waiting on the lock.  Targets whose
+# receipts lock is busy stay pending and are returned as ``applying``;
+# ``advance_isolation`` retries them after the blocker clears.
+
+INCIDENT_NOT_CONFIGURED = 'not_configured'
+INCIDENT_ALREADY_CONFIGURED = 'already_configured'
+INCIDENT_EVIDENCE_UNAVAILABLE = 'evidence_unavailable'
+INCIDENT_STALE_REVISION = 'stale_revision'
+INCIDENT_INCONSISTENT = 'inconsistent_evidence'
+INCIDENT_TARGET_NOT_DOWN = 'target_not_down'
+INCIDENT_PROTECTION_UNMET = 'protection_unmet'
+INCIDENT_ISOLATION_EXISTS = 'isolation_exists'
+INCIDENT_NO_ISOLATION = 'no_isolation'
+
+INCIDENT_STATE_APPLYING = 'applying'
+INCIDENT_STATE_ACTIVE = 'active'
+
+_OBSERVATION_PASS = 'pass'
+_OBSERVATION_FAIL = 'fail'
+_OBSERVATION_UNKNOWN = 'unknown'
+_OBSERVATION_RESULTS = frozenset(
+    (_OBSERVATION_PASS, _OBSERVATION_FAIL, _OBSERVATION_UNKNOWN))
+
+_LABEL_UP = 'up'
+_LABEL_DOWN = 'down'
+_LABEL_UNCERTAIN = 'uncertain'
+
+_MAX_INCIDENT_STATIONS = 8
+_MAX_INCIDENT_SEGMENTS = 64
+_MAX_INCIDENT_LANES = 96
+_MAX_INCIDENT_GROUPS = 8
+_MAX_NAMED_POOLS_PER_STATION = 4
+_MAX_LANE_PATH_SEGMENTS = 16
+_MAX_PROBE_BATCH = 256
+_MAX_TARGETS = 40
+_MAX_INCIDENT_MAX_FAULTS = 4
+
+
+class RelayIncidentError(Exception):
+    """An accident-isolation request is rejected by the incident state.
+
+    ``reason`` is one of the stable markers documented on
+    :class:`RelayIncident` (``not_configured``, ``already_configured``,
+    ``evidence_unavailable``, ``stale_revision``,
+    ``inconsistent_evidence``, ``target_not_down``, ``protection_unmet``,
+    ``isolation_exists``, ``no_isolation``).
+    """
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _incident_norm_path(path):
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _incident_sort_target(target):
+    station, pool = target
+    return (station, 0 if pool is None else 1, pool if pool is not None else '')
+
+
+class RelayIncident:
+    """Diagnose shared-uplink faults and drive pool isolation.
+
+    The control file is independent of every station database and may be
+    reopened by another process; all committed state (the topology, the latest
+    probe batch, the single accepted action and per-target effect markers)
+    lives in it.
+    """
+
+    def __init__(self, control_path):
+        if not isinstance(control_path, (str, os.PathLike)) or not os.fspath(control_path):
+            raise ValueError('control_path must be a non-empty filesystem path')
+        self.control_path = os.fspath(control_path)
+        with self._db(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS incident_meta ('
+                       'id INTEGER PRIMARY KEY CHECK (id = 1), '
+                       'config_json TEXT, '
+                       'revision_seq INTEGER NOT NULL DEFAULT 0)')
+            db.execute('INSERT OR IGNORE INTO incident_meta (id, config_json, revision_seq) '
+                       'VALUES (1, NULL, 0)')
+            db.execute('CREATE TABLE IF NOT EXISTS incident_observations ('
+                       'observer TEXT NOT NULL, probe_id TEXT NOT NULL, '
+                       'path_json TEXT NOT NULL, result TEXT NOT NULL, '
+                       'PRIMARY KEY (observer, probe_id))')
+            db.execute('CREATE TABLE IF NOT EXISTS isolation_action ('
+                       'id INTEGER PRIMARY KEY CHECK (id = 1), '
+                       'revision INTEGER NOT NULL, '
+                       'targets_json TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS isolation_targets ('
+                       'station TEXT NOT NULL, pool_key TEXT NOT NULL, '
+                       'position INTEGER NOT NULL, effective INTEGER NOT NULL '
+                       'DEFAULT 0, PRIMARY KEY (station, pool_key))')
+
+    @contextmanager
+    def _db(self, *, write=False):
+        with closing(sqlite3.connect(self.control_path, timeout=2)) as db, db:
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield db
+
+    # --- configuration --------------------------------------------------
+
+    @staticmethod
+    def _check_name(value, what):
+        if not Policies._valid_name(value):
+            raise ValueError(f'{what} must be a non-empty UTF-8 name of at most 128 bytes')
+        return value
+
+    @staticmethod
+    def _check_int(value, minimum, maximum, what):
+        if type(value) is not int or isinstance(value, bool) or not minimum <= value <= maximum:
+            raise ValueError(f'{what} must be an integer from {minimum} to {maximum}')
+        return value
+
+    @staticmethod
+    def _check_path_list(path, segments, what):
+        if not isinstance(path, (list, tuple)) or not 1 <= len(path) <= _MAX_LANE_PATH_SEGMENTS:
+            raise ValueError(f'{what} path must be a list or tuple of 1 to '
+                             f'{_MAX_LANE_PATH_SEGMENTS} distinct registered segments')
+        masks = 0
+        result = []
+        seen = set()
+        for segment in path:
+            if not isinstance(segment, str) or not segment or type(segment) is bool:
+                raise ValueError(f'{what} path segments must be non-empty strings')
+            if segment not in segments:
+                raise ValueError(f'{what} path names unregistered segment: {segment!r}')
+            if segment in seen:
+                raise ValueError(f'{what} path repeats segment: {segment!r}')
+            seen.add(segment)
+            result.append(segment)
+            masks |= 1 << segments[segment]
+        return tuple(result), masks
+
+    def configure(self, stations, segments, lanes, minimums, max_faults):
+        """Register the incident topology once.
+
+        See the module/task contract for the shape and bounds.  A second
+        successful configuration on this control file raises
+        ``RelayIncidentError('already_configured')``; malformed input raises
+        ``ValueError`` and leaves the file untouched.
+        """
+        if not isinstance(stations, Mapping) or not 1 <= len(stations) <= _MAX_INCIDENT_STATIONS:
+            raise ValueError('stations must map 1 to 8 station names to (station_path, receipts_path)')
+        station_map = {}
+        all_paths = {}
+        for name, pair in stations.items():
+            self._check_name(name, 'station name')
+            if name in station_map:
+                raise ValueError(f'duplicate station: {name!r}')
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f'station {name!r} must map to (station_path, receipts_path)')
+            station_path, receipts_path = pair
+            if not isinstance(station_path, (str, os.PathLike)) or not os.fspath(station_path):
+                raise ValueError(f'station {name!r} station_path must be a filesystem path')
+            if not isinstance(receipts_path, (str, os.PathLike)) or not os.fspath(receipts_path):
+                raise ValueError(f'station {name!r} receipts_path must be a filesystem path')
+            sp = _incident_norm_path(station_path)
+            rp = _incident_norm_path(receipts_path)
+            if sp == rp:
+                raise ValueError(f'station {name!r} station and receipts paths must differ')
+            for label, path in (('station_path', sp), ('receipts_path', rp)):
+                if path in all_paths:
+                    raise ValueError(
+                        f'all station/receipts file paths must be distinct: {path} '
+                        f'also used as {all_paths[path]}')
+                all_paths[path] = f'{name}:{label}'
+            station_map[name] = [sp, rp]
+        control_norm = _incident_norm_path(self.control_path)
+        if control_norm in all_paths:
+            raise ValueError('control_path must be independent of every station/receipts file')
+
+        if not isinstance(segments, (list, tuple)) or not 1 <= len(segments) <= _MAX_INCIDENT_SEGMENTS:
+            raise ValueError(f'segments must be a list or tuple of 1 to {_MAX_INCIDENT_SEGMENTS} names')
+        segment_index = {}
+        for segment in segments:
+            self._check_name(segment, 'segment name')
+            if segment in segment_index:
+                raise ValueError(f'duplicate segment: {segment!r}')
+            segment_index[segment] = len(segment_index)
+
+        if not isinstance(lanes, (list, tuple)) or not 1 <= len(lanes) <= _MAX_INCIDENT_LANES:
+            raise ValueError(f'lanes must be a list or tuple of 1 to {_MAX_INCIDENT_LANES} entries')
+        normalized_lanes = []
+        lane_keys = set()
+        groups = set()
+        named_pools = {name: set() for name in station_map}
+        for lane in lanes:
+            if not isinstance(lane, (list, tuple)) or len(lane) != 4:
+                raise ValueError('each lane must be (station, pool, group, path)')
+            station, pool, group, path = lane
+            self._check_name(station, 'lane station')
+            if station not in station_map:
+                raise ValueError(f'lane names unregistered station: {station!r}')
+            if pool is not None:
+                self._check_name(pool, 'lane pool name')
+                named_pools[station].add(pool)
+                if len(named_pools[station]) > _MAX_NAMED_POOLS_PER_STATION:
+                    raise ValueError(
+                        f'station {station!r} may register at most '
+                        f'{_MAX_NAMED_POOLS_PER_STATION} named pools plus the None bridge pool')
+            self._check_name(group, 'lane group')
+            groups.add(group)
+            if len(groups) > _MAX_INCIDENT_GROUPS:
+                raise ValueError(f'at most {_MAX_INCIDENT_GROUPS} groups are allowed')
+            key = (station, pool, group)
+            if key in lane_keys:
+                raise ValueError(f'duplicate lane (station, pool, group): {key!r}')
+            lane_keys.add(key)
+            path_names, _mask = self._check_path_list(path, segment_index, 'lane')
+            normalized_lanes.append([station, pool, group, list(path_names)])
+
+        if not isinstance(minimums, Mapping):
+            raise ValueError('minimums must map group names to required healthy lane counts')
+        minimum_map = {}
+        for group, minimum in minimums.items():
+            self._check_name(group, 'minimums group')
+            if group not in groups:
+                raise ValueError(f'minimums names group without lanes: {group!r}')
+            self._check_int(minimum, 0, _MAX_INCIDENT_LANES, f'minimum for group {group!r}')
+            minimum_map[group] = minimum
+        if set(minimum_map) != groups:
+            missing = sorted(groups - set(minimum_map))
+            raise ValueError(f'minimums must name every lane group; missing: {missing}')
+        group_totals = {}
+        for _station, _pool, group, _path in normalized_lanes:
+            group_totals[group] = group_totals.get(group, 0) + 1
+        for group, minimum in minimum_map.items():
+            if minimum > group_totals[group]:
+                raise ValueError(
+                    f'minimum for group {group!r} is {minimum} but the group has '
+                    f'{group_totals[group]} lanes')
+
+        self._check_int(max_faults, 1, _MAX_INCIDENT_MAX_FAULTS, 'max_faults')
+        if max_faults > len(segment_index):
+            raise ValueError('max_faults must not exceed the number of registered segments')
+
+        payload = {
+            'stations': station_map,
+            'segments': list(segments),
+            'lanes': normalized_lanes,
+            'minimums': minimum_map,
+            'max_faults': max_faults,
+        }
+        with self._db(write=True) as db:
+            row = db.execute('SELECT config_json FROM incident_meta WHERE id=1').fetchone()
+            if row is not None and row[0] is not None:
+                raise RelayIncidentError(INCIDENT_ALREADY_CONFIGURED)
+            db.execute('UPDATE incident_meta SET config_json=? WHERE id=1',
+                       (json.dumps(payload, ensure_ascii=False, separators=(',', ':')),))
+        return None
+
+    def _load_config(self, db):
+        row = db.execute('SELECT config_json FROM incident_meta WHERE id=1').fetchone()
+        if row is None or row[0] is None:
+            return None
+        cfg = json.loads(row[0])
+        cfg['segment_index'] = {name: i for i, name in enumerate(cfg['segments'])}
+        cfg['lane_masks'] = [
+            self._path_mask(lane[3], cfg['segment_index']) for lane in cfg['lanes']]
+        return cfg
+
+    @staticmethod
+    def _path_mask(path_names, segment_index):
+        mask = 0
+        for name in path_names:
+            mask |= 1 << segment_index[name]
+        return mask
+
+    def _require_config(self, db):
+        cfg = self._load_config(db)
+        if cfg is None:
+            raise RelayIncidentError(INCIDENT_NOT_CONFIGURED)
+        return cfg
+
+    def _verify_station_paths(self, station_id, station_path, receipts_path):
+        if not Policies._valid_name(station_id):
+            raise ValueError('station_id must be a non-empty UTF-8 name')
+        with self._db() as db:
+            cfg = self._load_config(db)
+        if cfg is None or station_id not in cfg['stations']:
+            raise ValueError(f'station not registered in incident: {station_id!r}')
+        registered_station, registered_receipts = cfg['stations'][station_id]
+        if (_incident_norm_path(station_path) != registered_station
+                or _incident_norm_path(receipts_path) != registered_receipts):
+            raise ValueError(
+                f'RelayRuntime path pair for station {station_id!r} does not match '
+                'the incident configuration')
+
+    # --- observations --------------------------------------------------
+
+    def record_observations(self, reports):
+        """Replace the committed probe batch and return its new revision."""
+        if not isinstance(reports, (list, tuple)) or len(reports) > _MAX_PROBE_BATCH:
+            raise ValueError(f'reports must be a list or tuple of at most {_MAX_PROBE_BATCH} entries')
+        validated = []
+        seen = set()
+        with self._db() as db:
+            cfg = self._require_config(db)
+        for report in reports:
+            if not isinstance(report, (list, tuple)) or len(report) != 4:
+                raise ValueError('each report must be (observer, probe_id, path, result)')
+            observer, probe_id, path, result = report
+            self._check_name(observer, 'observer')
+            if observer not in cfg['stations']:
+                raise ValueError(f'observation observer is not a registered station: {observer!r}')
+            self._check_name(probe_id, 'probe_id')
+            if result not in _OBSERVATION_RESULTS:
+                raise ValueError('observation result must be "pass", "fail", or "unknown"')
+            path_names, _mask = self._check_path_list(path, cfg['segment_index'], 'observation')
+            identity = (observer, probe_id)
+            if identity in seen:
+                raise ValueError(f'duplicate (observer, probe_id) in batch: {identity!r}')
+            seen.add(identity)
+            validated.append((observer, probe_id, path_names, result))
+        with self._db(write=True) as db:
+            _cfg = self._require_config(db)
+            seq = db.execute('SELECT revision_seq FROM incident_meta WHERE id=1').fetchone()[0]
+            revision = seq + 1
+            if revision > _MAX_TIME_MS:
+                raise ValueError('observation revision limit reached')
+            db.execute('DELETE FROM incident_observations')
+            db.executemany(
+                'INSERT INTO incident_observations (observer, probe_id, path_json, result) '
+                'VALUES (?,?,?,?)',
+                [(observer, probe_id,
+                  json.dumps(path_names, ensure_ascii=False, separators=(',', ':')), result)
+                 for observer, probe_id, path_names, result in validated])
+            db.execute('UPDATE incident_meta SET revision_seq=? WHERE id=1', (revision,))
+        return revision
+
+    def _load_observations(self, db):
+        rows = db.execute(
+            'SELECT observer, probe_id, path_json, result FROM incident_observations '
+            'ORDER BY observer, probe_id').fetchall()
+        return [(observer, probe_id, json.loads(path_json), result)
+                for observer, probe_id, path_json, result in rows]
+
+    # --- diagnosis -----------------------------------------------------
+
+    @staticmethod
+    def _compatible_sets(cfg, observations):
+        """All segment masks ``S`` with ``|S| <= max_faults`` compatible
+        with the batch.  A pass path must be disjoint from ``S``; a fail
+        path must intersect ``S``; unknown reports impose nothing."""
+        segment_count = len(cfg['segments'])
+        full_mask = (1 << segment_count) - 1
+        pass_union = 0
+        fail_masks = []
+        for _observer, _probe_id, path_names, result in observations:
+            mask = RelayIncident._path_mask(path_names, cfg['segment_index'])
+            if result == _OBSERVATION_PASS:
+                pass_union |= mask
+            elif result == _OBSERVATION_FAIL:
+                fail_masks.append(mask)
+        fail_masks = tuple(dict.fromkeys(fail_masks))
+        allowed_indices = [i for i in range(segment_count)
+                           if not ((pass_union >> i) & 1)]
+        compatible = []
+        for size in range(0, cfg['max_faults'] + 1):
+            for combo in combinations(allowed_indices, size):
+                fault_set = 0
+                for index in combo:
+                    fault_set |= 1 << index
+                for fail_mask in fail_masks:
+                    if not (fault_set & fail_mask):
+                        break
+                else:
+                    compatible.append(fault_set)
+        return compatible
+
+    @staticmethod
+    def _lane_labels(cfg, compatible):
+        """Label every lane from the family of compatible fault sets."""
+        union_faults = 0
+        for fault_set in compatible:
+            union_faults |= fault_set
+        labels = {}
+        for lane, lane_mask in zip(cfg['lanes'], cfg['lane_masks']):
+            station, pool, group, _path = lane
+            key = (station, pool, group)
+            if lane_mask & union_faults == 0:
+                # No compatible fault set can touch this lane's path.
+                labels[key] = _LABEL_UP
+                continue
+            connected_somewhere = False
+            for fault_set in compatible:
+                if fault_set & lane_mask == 0:
+                    connected_somewhere = True
+                    break
+            labels[key] = _LABEL_UNCERTAIN if connected_somewhere else _LABEL_DOWN
+        return labels
+
+    def inspect(self):
+        """Return ``(revision, labels)`` for the latest committed batch.
+
+        ``labels`` maps every ``(station, pool, group)`` lane key to
+        ``up``/``down``/``uncertain``.  Contradictory evidence (no compatible
+        fault set) raises ``RelayIncidentError('inconsistent_evidence')``.
+        """
+        with self._db() as db:
+            cfg = self._require_config(db)
+            revision = db.execute(
+                'SELECT revision_seq FROM incident_meta WHERE id=1').fetchone()[0]
+            if revision == 0:
+                raise RelayIncidentError(INCIDENT_EVIDENCE_UNAVAILABLE)
+            observations = self._load_observations(db)
+        compatible = self._compatible_sets(cfg, observations)
+        if not compatible:
+            raise RelayIncidentError(INCIDENT_INCONSISTENT)
+        return revision, self._lane_labels(cfg, compatible)
+
+    # --- isolation state machine --------------------------------------
+
+    @staticmethod
+    def _validate_targets(targets):
+        if not isinstance(targets, (list, tuple)) or not 1 <= len(targets) <= _MAX_TARGETS:
+            raise ValueError(f'targets must be a non-empty list or tuple of at most {_MAX_TARGETS} pairs')
+        canonical = set()
+        ordered = []
+        for target in targets:
+            if not isinstance(target, (list, tuple)) or len(target) != 2:
+                raise ValueError('each target must be a (station, pool) pair')
+            station, pool = target
+            RelayIncident._check_name(station, 'target station')
+            if pool is not None:
+                RelayIncident._check_name(pool, 'target pool')
+            key = (station, pool)
+            if key in canonical:
+                raise ValueError(f'duplicate isolation target: {key!r}')
+            canonical.add(key)
+            ordered.append(key)
+        return tuple(sorted(ordered, key=_incident_sort_target))
+
+    def _load_action(self, db):
+        row = db.execute('SELECT revision, targets_json FROM isolation_action '
+                          'WHERE id=1').fetchone()
+        if row is None:
+            return None
+        revision, targets_json = row
+        targets = tuple((station, pool) for station, pool in json.loads(targets_json))
+        target_rows = db.execute(
+            'SELECT station, pool_key, effective FROM isolation_targets '
+            'ORDER BY position').fetchall()
+        return {
+            'revision': revision,
+            'targets': targets,
+            'rows': [(station, None if pool_key == '' else pool_key, effective)
+                     for station, pool_key, effective in target_rows],
+        }
+
+    def _protection_holds(self, cfg, compatible, target_set):
+        minimums = cfg['minimums']
+        remaining = [(lane, mask) for lane, mask in zip(cfg['lanes'], cfg['lane_masks'])
+                     if (lane[0], lane[1]) not in target_set]
+        for fault_set in compatible:
+            healthy = {group: 0 for group in minimums}
+            for lane, mask in remaining:
+                if fault_set & mask == 0:
+                    healthy[lane[2]] += 1
+            for group, required in minimums.items():
+                if healthy.get(group, 0) < required:
+                    return False
+        return True
+
+    def isolate(self, revision, targets):
+        """Accept one isolation request and drive its effect forward.
+
+        Returns ``(state, guarded)`` exactly like :meth:`advance_isolation`.
+        Re-submitting the accepted revision with the same target set (order
+        independent) retrieves/advances the original action even after a
+        newer observation batch was committed.
+        """
+        if type(revision) is not int or isinstance(revision, bool) \
+                or not 1 <= revision <= _MAX_TIME_MS:
+            raise ValueError('revision must be an integer from 1 to 2**53-1')
+        canonical = self._validate_targets(targets)
+
+        replay_match = False
+        with self._db() as db:
+            cfg = self._require_config(db)
+            # Targets must name pools that actually carry registered lanes.
+            registered_pools = {(lane[0], lane[1]) for lane in cfg['lanes']}
+            for target in canonical:
+                if target not in registered_pools:
+                    raise ValueError(f'target pool has no registered lane: {target!r}')
+            action = self._load_action(db)
+            if action is not None:
+                if action['revision'] == revision and action['targets'] == canonical:
+                    # Defer the advance until this read transaction is closed,
+                    # so its short control write is not blocked by this read.
+                    replay_match = True
+                else:
+                    raise RelayIncidentError(INCIDENT_ISOLATION_EXISTS)
+            else:
+                current_revision = db.execute(
+                    'SELECT revision_seq FROM incident_meta WHERE id=1').fetchone()[0]
+                if current_revision == 0:
+                    raise RelayIncidentError(INCIDENT_EVIDENCE_UNAVAILABLE)
+                if revision != current_revision:
+                    raise RelayIncidentError(INCIDENT_STALE_REVISION)
+                observations = self._load_observations(db)
+
+        if replay_match:
+            return self.advance_isolation()
+
+        compatible = self._compatible_sets(cfg, observations)
+        if not compatible:
+            raise RelayIncidentError(INCIDENT_INCONSISTENT)
+        labels = self._lane_labels(cfg, compatible)
+        for target in canonical:
+            has_down = any(label == _LABEL_DOWN
+                           for (station, pool, _group), label in labels.items()
+                           if (station, pool) == target)
+            if not has_down:
+                raise RelayIncidentError(INCIDENT_TARGET_NOT_DOWN)
+        target_set = set(canonical)
+        if not self._protection_holds(cfg, compatible, target_set):
+            raise RelayIncidentError(INCIDENT_PROTECTION_UNMET)
+
+        payload_targets = [[station, pool] for station, pool in canonical]
+        with self._db(write=True) as db:
+            existing = db.execute('SELECT revision, targets_json FROM isolation_action '
+                                  'WHERE id=1').fetchone()
+            if existing is not None:
+                # A concurrent management process won the acceptance race.
+                existing_targets = tuple(
+                    (station, pool) for station, pool in json.loads(existing[1]))
+                if not (existing[0] == revision and existing_targets == canonical):
+                    raise RelayIncidentError(INCIDENT_ISOLATION_EXISTS)
+            else:
+                db.execute('INSERT INTO isolation_action (id, revision, targets_json) '
+                           'VALUES (1, ?, ?)',
+                           (revision, json.dumps(payload_targets, ensure_ascii=False,
+                                                 separators=(',', ':'))))
+                db.executemany(
+                    'INSERT INTO isolation_targets (station, pool_key, position, effective) '
+                    'VALUES (?, ?, ?, 0)',
+                    [(station, '' if pool is None else pool, position)
+                     for position, (station, pool) in enumerate(canonical)])
+        # The write transaction is closed before driving effects, which open
+        # their own short control transactions while holding receipts locks.
+        return self.advance_isolation()
+
+    def advance_isolation(self):
+        """Apply every still-pending target that can take effect now.
+
+        Returns ``(state, guarded)``; ``guarded`` is the sorted tuple of
+        targets whose effective marker is already committed.  Raises
+        ``RelayIncidentError('no_isolation')`` when no action was accepted.
+        """
+        with self._db() as db:
+            cfg = self._require_config(db)
+            action = self._load_action(db)
+        if action is None:
+            raise RelayIncidentError(INCIDENT_NO_ISOLATION)
+        for station, pool, effective in action['rows']:
+            if not effective:
+                # _effect_one commits the marker in the control database while
+                # holding this station's receipts write lock.
+                self._effect_one(cfg, station, pool)
+        with self._db() as db:
+            action = self._load_action(db)
+        guarded = tuple(sorted(
+            ((station, pool) for station, pool, effective in action['rows'] if effective),
+            key=_incident_sort_target))
+        state = (INCIDENT_STATE_ACTIVE
+                 if len(guarded) == len(action['targets']) else INCIDENT_STATE_APPLYING)
+        return state, guarded
+
+    def _effect_one(self, cfg, station, pool):
+        """Publish one target's effect under the receipts write lock.
+
+        Returns True when the marker can be published now.  A busy receipts
+        lock (another claim or an external lock holder) makes the target stay
+        pending; the caller never waits on that lock.
+        """
+        receipts_path = cfg['stations'][station][1]
+        receipts = sqlite3.connect(receipts_path, timeout=0)
+        try:
+            try:
+                receipts.execute('PRAGMA busy_timeout=0')
+                receipts.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as exc:
+                if 'locked' in str(exc).lower() or 'busy' in str(exc).lower():
+                    return False
+                raise
+            # Hold the receipts write lock across the control-marker commit,
+            # so a claim transaction cannot linearize between the marker and
+            # its own attempt insert.  We write nothing into the receipts DB.
+            with self._db(write=True) as control:
+                control.execute(
+                    'UPDATE isolation_targets SET effective=1 '
+                    'WHERE station=? AND pool_key=? AND effective=0',
+                    (station, '' if pool is None else pool))
+            return True
+        finally:
+            try:
+                receipts.rollback()
+            finally:
+                receipts.close()
+
+    def is_effective(self, station, pool):
+        """Worker-facing point read: is this target's effect committed?"""
+        with self._db() as db:
+            row = db.execute(
+                'SELECT effective FROM isolation_targets '
+                'WHERE station=? AND pool_key=?',
+                (station, '' if pool is None else pool)).fetchone()
+        return bool(row is not None and row[0])
 
